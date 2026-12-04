@@ -333,9 +333,10 @@ attributes mark where activation happened but are not the query path.
 Links created at ingestion from attributes or content markers produce
 the same records. A skill in a named organization is qualified as in
 the registry's URI form,
-`skill = '@acme/code-review/1'`. The name-only and
-organization-qualified forms are extensions this RFC proposes;
-the prompt filter accepts only the `name/version` form. Exact
+`skill = '@acme/code-review/1'`. The name-only,
+organization-qualified and workspace-qualified forms are extensions
+this RFC proposes; the prompt filter accepts only the `name/version`
+form, and prompt links record no workspace. Exact
 matching matters here; substring matching over trace
 content would match `code-review` inside `code-review-strict` and
 version `1` inside version `10`, making an adoption count wrong
@@ -589,19 +590,24 @@ can map it to these attributes without changing the contract.
 ## Queries
 
 The `skill` filter on `search_traces` accepts only `=` and uses the
-form `[@organization/]name[/version]`. Omitting the version matches all
-versions of the skill. `skill.workspace` accepts only `=`, must
-accompany `skill`, and defaults to the caller's active workspace. Both
-predicates match the same link. Aliases are not accepted: aliases
-passed to `link_skill` are resolved when the link is created, and
-traces store the concrete version.
+form `[workspace:][@organization/]name[/version]`. Omitting the
+version matches all versions of the skill. Omitting the workspace
+means the caller's active workspace. Workspace, organization and skill
+names cannot contain `:`, so the prefix is unambiguous. Each `skill`
+clause is checked on its own, as with the `prompt` filter: a trace
+matches when every clause matches at least one of its links (a link
+records that one span used one skill version). Aliases are not
+accepted: aliases passed to `link_skill` are resolved when the link
+is created, and traces store the concrete version.
 
 - `skill = 'code-review'`: all versions of a skill;
 - `skill = 'code-review/1'`: one version;
 - `skill = '@acme/code-review'`: all versions in a named organization;
 - `skill = '@acme/code-review/1'`: one version in a named organization;
-- `skill.workspace = 'shared' AND skill = 'code-review/1'`: a skill in
-  another workspace.
+- `skill = 'shared:code-review/1'`: a skill in another workspace;
+- `skill = 'shared:code-review/1' AND skill = 'lint/2'`: traces that
+  used both, a skill from another workspace and one from the active
+  workspace.
 
 ## Skill identification
 
