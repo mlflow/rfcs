@@ -939,21 +939,22 @@ class AgentPlugin:
     aliases: dict[str, str] = field(default_factory=dict)  # read-only; manifest version targets
     latest_version: str | None = None  # read-only, Agent Plugin resolution rule
     source_type: SkillSourceType | None = None
-    skill_count: int = 0
-    mcp_server_count: int = 0
+    asset_counts: dict[str, int] = field(default_factory=lambda: {"skills": 0, "mcp_servers": 0})
     created_by: str | None = None
     last_updated_by: str | None = None
     creation_timestamp: int | None = None
     last_updated_timestamp: int | None = None
 ```
 
-`status`, `source_type`, `skill_count`, and `mcp_server_count` are read-only
-on the parent. All four describe the version identified by `latest_version`.
-The counts are the number of entries in that version's `skills` list and
-`mcp_servers` dictionary, respectively. Each plugin-local MCP server name
-counts once, including when two names reference the same endpoint.
+`status`, `source_type`, and `asset_counts` are read-only on the parent and
+describe the version identified by `latest_version`. The `asset_counts` map
+is keyed by asset type. For example, `{"skills": 3, "mcp_servers": 2}`
+describes three entries in the version's `skills` list and two local names
+in its `mcp_servers` dictionary. Each local name counts once, even when
+two names reference the same endpoint. Both keys are present when their
+counts are zero. Future asset types can add keys to the map.
 When no version resolves, `latest_version`, `status`, and `source_type` are
-`None` (JSON `null`), and both counts are zero.
+`None` (JSON `null`), and `asset_counts` is `{"skills": 0, "mcp_servers": 0}`.
 
 Parent `description` and `icons` are mutable MLflow
 presentation metadata. When `description` is unset, the UI may fall back to
@@ -2806,8 +2807,7 @@ class AgentPluginResponse(BaseModel):
     status: str | None = None
     latest_version: str | None = None
     source_type: str | None = None
-    skill_count: int = 0
-    mcp_server_count: int = 0
+    asset_counts: dict[str, int] = Field(default_factory=lambda: {"skills": 0, "mcp_servers": 0})
     aliases: list[AgentPluginAliasResponse] = Field(default_factory=list)
     tags: dict[str, str] = Field(default_factory=dict)
     created_by: str | None = None
