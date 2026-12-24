@@ -185,12 +185,14 @@ sanitization guardrail that rewrites the prompt is seen by the router. The table
 | `HAS_IMAGES`             | boolean | Any message has an image (or other non-text) content part.                                                                                                                  |
 | `RESPONSE_FORMAT`        | string  | `text`, `json_object` or `json_schema`. Missing if unset.                                                                                                                    |
 | `STREAM`                 | boolean | The request asks for streaming.                                                                                                                                              |
-| `LAST_USER_MESSAGE`      | string  | Text of the most recent user-role message, with multiple text parts joined by `\n`. Only usable with `CONTAINS_ANY`.                                                         |
+| `LAST_USER_MESSAGE`      | string  | Text of the most recent user-role message that has text, with multiple text parts joined by `\n`. Only usable with `CONTAINS_ANY`. User turns that carry only tool results are skipped, so an agent loop keeps matching on the user's question. |
 
-The extraction code is the only format-specific part. It lives in one module with a single function per
-`PassthroughAction` plus the unified chat and embeddings payloads. Embeddings requests only produce
-`ESTIMATED_INPUT_TOKENS`. The raw proxy route (`/gateway/{endpoint}/proxy/...`) has an opaque body, so it produces no
-attributes and always uses `default_group`.
+The extraction code is the only format-specific part, and it lives in one module
+(`mlflow/gateway/rule_based_routing.py`). It reads the shared shapes of each supported format (`messages`, `contents`,
+`input`, `system` / `instructions` / `systemInstruction`, content parts with `text` or an image type) instead of
+branching per route. Two inputs come from the route rather than the body: embeddings requests only produce
+`ESTIMATED_INPUT_TOKENS`, and Gemini `streamGenerateContent` sets `STREAM`. The raw proxy route
+(`/gateway/{endpoint}/proxy/...`) has an opaque body, so it produces no attributes and always uses `default_group`.
 
 **Missing attributes.** If a condition references an attribute the request does not have, the condition is false (the
 same rule as Portkey). It is never an error. A rule like "`MAX_OUTPUT_TOKENS` > 4000" therefore does not match
@@ -287,6 +289,8 @@ Validation runs in the SQLAlchemy gateway mixin, next to `_validate_endpoint_mod
   strategy. FALLBACK mappings may never have a group because the fallback chain is shared by every group.
 - `default_group` or any `route_to` names a group that has no PRIMARY models.
 - A rule has no conditions. A catch-all rule is what `default_group` is for.
+- Two rules have the same name, or a rule is named `default`. That name is reserved for the trace attribute recorded
+  when no rule matches.
 - An operator is not valid for the attribute's type, or the value field does not match the operator.
 - Group weights fail `_validate_gateway_traffic_weights`, which is applied per group.
 - There are more than 50 rules or 100 `string_values` in one condition. These limits keep evaluation cheap and are
@@ -294,6 +298,11 @@ Validation runs in the SQLAlchemy gateway mixin, next to `_validate_endpoint_mod
 
 A group that no rule routes to is allowed but logged at `WARNING`. It is usually a mistake, but it is useful while
 staging a config.
+
+The same checks run on the endpoint's resulting state for `UpdateGatewayEndpoint`, attaching a model, and detaching a
+model. So detaching the last model of a group that a rule targets is rejected. Switching `routing_strategy` away from
+`RULE_BASED` clears `routing_config`, and clears the groups on existing models unless new `model_configs` are passed
+in the same call. This saves the caller from undoing each rule-based setting by hand.
 
 ### Storage
 
@@ -325,7 +334,11 @@ RULE_BASED:
 Each method (`chat`, `chat_stream`, `embeddings`, `passthrough`, `proxy`, ...) extracts attributes from its payload,
 evaluates the rules, and delegates to the chosen group's provider. Because it sits inside `FallbackProvider`, a failure
 in the chosen group falls through to the endpoint's FALLBACK models just as a failure of the single PRIMARY model does
-today. Fallback does not try other groups. That would quietly send "hard" requests to the budget model, which is the
+today.
+
+At request time, models whose API key was deleted are already dropped from the resolved config. If that empties a
+group, rules that route to it are skipped and the request is checked against the next rule. If it empties the default
+group, the endpoint returns an error, as an endpoint with no usable PRIMARY model does today. Fallback does not try other groups. That would quietly send "hard" requests to the budget model, which is the
 opposite of what the operator configured.
 
 The router runs inside the provider call, so it sees the payload after `run_pre_llm_guardrails`. Budget checks and
@@ -333,14 +346,15 @@ guardrails stay per endpoint. They do not depend on the group.
 
 **Cost.** Attribute extraction is a single pass over the message list, with string lengths and one lower-cased copy of
 the last user message for keyword checks. Rule evaluation is at most 50 rules with a few comparisons each. This is
-negligible next to an upstream LLM call. The PR will include a micro-benchmark to confirm it.
+negligible next to an upstream LLM call.
 
 ### Observability
 
-When usage tracking is on, the gateway span gets two attributes: `mlflow.gateway.routing.group` (the chosen group) and
-`mlflow.gateway.routing.rule` (the matching rule's name, or `"default"`). This lets users answer "what share of traffic
-went to frontier, and why" with existing trace search, without new infrastructure. The `create`/`update` telemetry
-events in `mlflow/telemetry/events.py` already record `routing_strategy`. They will also record `num_routing_rules`.
+When usage tracking is on, the gateway span gets two attributes, defined next to the gateway's other span attributes
+in `GatewaySpanAttributeKey`: `routing_group` (the chosen group) and `routing_rule` (the matching rule's name, its
+index as `rule-<n>` if it is unnamed, or `default`). This lets users answer "what share of traffic went to frontier,
+and why" with existing trace search, without new infrastructure. Neither value is request content, so both are kept
+when `exclude_content` is on.
 
 ### UI
 
@@ -350,7 +364,8 @@ group selector. The UI will ship as a separate PR after the backend.
 
 ### Rollout as PRs
 
-1. **Backend** (proto, entities, store, migration, `RuleBasedRouteProvider`, attribute extraction, tests).
+1. **Backend** (proto, entities, store, migration, `RuleBasedRouteProvider`, attribute extraction, tests). This PR is
+   open as a draft alongside the RFC so reviewers can see the design in code.
 2. **UI** for creating and editing rule-based endpoints.
 3. **Docs**: a new section in the AI Gateway routing docs with the examples above.
 
