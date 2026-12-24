@@ -157,6 +157,89 @@ What I take from this:
 - **Tier → list of models** (LiteLLM) maps directly onto the existing PRIMARY-with-weights model, so a group is just
   that.
 
+## Config shape: full examples of both options
+
+The issue discussion asked for complete configurations of both candidate shapes. Both examples below describe the same
+endpoint:
+
+- Short, tool-free requests go to a budget tier, which splits traffic 70/30 between two cheap models.
+- Requests that are long, agentic (tools and a long conversation), or that ask for hard work ("prove", "root cause",
+  ...) go to a frontier model.
+- Any failure falls back to a second frontier provider.
+
+Only the routing part differs. Models, groups and fallback are the same in both.
+
+**Option A: operator DSL.** Conditions are a nested expression tree with `all` / `any` / `not` and Mongo-style
+comparators (similar to Portkey):
+
+```yaml
+name: support-assistant
+routing_strategy: RULE_BASED
+model_configs:
+  - {model_definition_id: d-gpt-mini,     linkage_type: PRIMARY,  routing_group: budget, weight: 0.7}
+  - {model_definition_id: d-claude-haiku, linkage_type: PRIMARY,  routing_group: budget, weight: 0.3}
+  - {model_definition_id: d-claude-opus,  linkage_type: PRIMARY,  routing_group: frontier}
+  - {model_definition_id: d-gpt-frontier, linkage_type: FALLBACK, fallback_order: 0}
+fallback_config:
+  strategy: SEQUENTIAL
+routing_config:
+  default_group: budget
+  rules:
+    - name: needs-frontier
+      route_to: frontier
+      when:
+        any:
+          - estimated_input_tokens: {gt: 8000}
+          - all:
+              - has_tools: {eq: true}
+              - message_count: {gte: 6}
+          - last_user_message: {contains_any: ["prove", "step by step", "refactor", "root cause"]}
+```
+
+**Option B: simpler declarative form (proposed).** Each rule is a flat list of conditions that must all hold, built
+from a fixed set of attributes and comparators. OR is written as separate rules that route to the same group:
+
+```yaml
+name: support-assistant
+routing_strategy: RULE_BASED
+model_configs:
+  - {model_definition_id: d-gpt-mini,     linkage_type: PRIMARY,  routing_group: budget, weight: 0.7}
+  - {model_definition_id: d-claude-haiku, linkage_type: PRIMARY,  routing_group: budget, weight: 0.3}
+  - {model_definition_id: d-claude-opus,  linkage_type: PRIMARY,  routing_group: frontier}
+  - {model_definition_id: d-gpt-frontier, linkage_type: FALLBACK, fallback_order: 0}
+fallback_config:
+  strategy: SEQUENTIAL
+routing_config:
+  default_group: budget
+  rules:
+    - name: long-context
+      route_to: frontier
+      conditions:
+        - {attribute: ESTIMATED_INPUT_TOKENS, operator: GT, number_value: 8000}
+    - name: agentic
+      route_to: frontier
+      conditions:
+        - {attribute: HAS_TOOLS,     operator: EQ,  bool_value: true}
+        - {attribute: MESSAGE_COUNT, operator: GTE, number_value: 6}
+    - name: hard-keywords
+      route_to: frontier
+      conditions:
+        - attribute: LAST_USER_MESSAGE
+          operator: CONTAINS_ANY
+          string_values: ["prove", "step by step", "refactor", "root cause"]
+```
+
+Option B is a little longer, but I prefer it for v1:
+
+- **It maps directly onto proto messages and form fields.** Option A's recursive `any`/`all` tree needs a recursive proto
+  message or a JSON blob, and a tree editor in the UI.
+- **Every rule has a name.** That name is what the trace records, so "why did this go to frontier?" has a one-word
+  answer: `hard-keywords` rather than "the third branch of `needs-frontier`".
+- **Validation is per condition.** Each condition can be checked when the endpoint is saved, and an error message can
+  point at a single rule and condition.
+- **Option A can still be added later.** A `when` tree can be introduced as an alternative to `conditions` on the same
+  rule without breaking anything. Going the other way, from A to B, would be a breaking change.
+
 ## Detailed design
 
 ### Concepts
@@ -390,7 +473,10 @@ and need no new mapping field. But each target endpoint has its own guardrails, 
 so one request would be governed by two endpoints' policies, and endpoints could form cycles. Groups inside one
 endpoint keep a single policy boundary.
 
-**A string expression DSL** (for example CEL, or a small grammar):
+**The operator DSL** (Option A above) is covered in "Config shape: full examples of both options".
+
+**A string expression DSL** (for example CEL, or a small grammar). This is a third shape, with the same `routing_config`
+as Option A but written as one string per rule:
 
 ```yaml
 routing_config:
@@ -402,19 +488,20 @@ routing_config:
       route_to: frontier
 ```
 
-This is more compact and allows OR and nesting. It also needs a parser, error messages with positions, a sandboxing
+This is the most compact form and allows OR and nesting. It also needs a parser, error messages with positions, a sandboxing
 story, and a UI that either embeds a code editor or round-trips text to form fields. CEL would add a new dependency
 (`cel-python`). The structured form above can express the same rules with one extra rule per OR branch, and it maps
 directly to proto fields and form controls. If the structured form turns out to be too limiting, a `when` expression
 can be added later as an alternative to `conditions` without breaking anything.
 
-| Criterion                       | Structured conditions (proposed) | Expression DSL | Arbitrary JSON path |
-| :------------------------------ | :------------------------------- | :------------- | :------------------ |
-| Validation when saved           | Full                             | Parse only     | Weak                |
-| UI form editing                 | Natural                          | Hard           | Medium              |
-| OR / nesting                    | Via multiple rules               | Yes            | Depends             |
-| Works across payload formats    | Yes (normalized attributes)      | Yes            | No: per format      |
-| New dependencies                | None                             | Likely         | `jsonpath` lib      |
+| Criterion                    | B: structured conditions (proposed) | A: operator DSL      | String DSL (CEL etc.) | Arbitrary JSON path |
+| :--------------------------- | :---------------------------------- | :------------------- | :-------------------- | :------------------ |
+| Validation when saved        | Full, per condition                 | Full, per tree node  | Parse only            | Weak                |
+| Proto / storage shape        | Flat messages                       | Recursive message    | One string            | One string          |
+| UI form editing              | Natural                             | Tree editor          | Code editor           | Medium              |
+| OR / nesting                 | Via multiple rules                  | Yes                  | Yes                   | Depends             |
+| Works across payload formats | Yes (normalized attributes)         | Yes                  | Yes                   | No: per format      |
+| New dependencies             | None                                | None                 | Likely (`cel-python`) | `jsonpath` lib      |
 
 **Arbitrary JSON-path conditions on the body** (`$.messages[-1].content`). This is flexible, but every rule then
 depends on one payload format. A rule written for OpenAI chat silently never matches Anthropic Messages, so the same
